@@ -7,11 +7,9 @@ namespace App\Filament\Tenant\Resources;
 use App\Filament\Tenant\Resources\GpsTrackResource\Pages;
 use App\Models\Tenant\Device;
 use App\Models\Tenant\GpsTrack;
+use Filament\Actions\Action;
 use Filament\Forms\Components\DatePicker;
-use Filament\Infolists\Components\TextEntry;
 use Filament\Resources\Resource;
-use Filament\Schemas\Components\Section;
-use Filament\Schemas\Schema;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Filters\Filter;
 use Filament\Tables\Filters\SelectFilter;
@@ -84,6 +82,10 @@ class GpsTrackResource extends Resource
                     ->sortable()
                     ->toggleable(isToggledHiddenByDefault: true),
             ])
+            ->recordUrl(
+                fn (GpsTrack $record): ?string => static::mapsUrl($record),
+                shouldOpenInNewTab: true,
+            )
             ->filters([
                 SelectFilter::make('device_id')
                     ->label('Dispositivo')
@@ -116,95 +118,43 @@ class GpsTrackResource extends Resource
                             });
                     }),
             ])
+            ->actions([
+                Action::make('view_in_maps')
+                    ->label('Ver en mapa')
+                    ->icon('heroicon-o-map-pin')
+                    ->url(fn (GpsTrack $record): ?string => static::mapsUrl($record))
+                    ->openUrlInNewTab()
+                    ->extraAttributes(['rel' => 'noopener noreferrer'])
+                    ->disabled(fn (GpsTrack $record): bool => static::mapsUrl($record) === null)
+                    ->tooltip(fn (GpsTrack $record): ?string => static::mapsUrl($record) === null
+                        ? 'Sin coordenadas registradas'
+                        : null),
+            ])
             ->defaultSort('time', 'desc');
     }
 
-    public static function infolist(Schema $schema): Schema
+    /**
+     * URL de Google Maps para un punto GPS.
+     * Devuelve null si el registro no tiene coordenadas utilizables.
+     */
+    private static function mapsUrl(GpsTrack $record): ?string
     {
-        return $schema->schema([
-            Section::make('Dispositivo')
-                ->icon('heroicon-o-device-phone-mobile')
-                ->description('Información del equipo y su usuario asignado')
-                ->schema([
-                    TextEntry::make('device.imei')
-                        ->label('IMEI')
-                        ->icon('heroicon-m-device-phone-mobile')
-                        ->copyable(),
-                    TextEntry::make('device.user.name')
-                        ->label('Usuario asignado')
-                        ->icon('heroicon-m-user')
-                        ->placeholder('Sin usuario'),
-                    TextEntry::make('device.user.email')
-                        ->label('Email')
-                        ->icon('heroicon-m-envelope')
-                        ->placeholder('Sin email')
-                        ->copyable(),
-                ])
-                ->columns(3),
+        // Se leen los valores crudos de la base de datos: el cast decimal:8
+        // lanza excepción si el valor viniera vacío o no numérico.
+        $latitude = $record->getRawOriginal('latitude');
+        $longitude = $record->getRawOriginal('longitude');
 
-            Section::make('Ubicación')
-                ->icon('heroicon-o-map-pin')
-                ->description('Coordenadas reportadas por el dispositivo')
-                ->schema([
-                    TextEntry::make('latitude')
-                        ->label('Latitud')
-                        ->icon('heroicon-m-arrows-up-down')
-                        ->copyable(),
-                    TextEntry::make('longitude')
-                        ->label('Longitud')
-                        ->icon('heroicon-m-arrows-right-left')
-                        ->copyable(),
-                    TextEntry::make('accuracy')
-                        ->label('Precisión')
-                        ->icon('heroicon-m-signal')
-                        ->formatStateUsing(fn (int $state): string => "{$state} metros")
-                        ->badge()
-                        ->color(fn (int $state): string => match (true) {
-                            $state <= 20  => 'success',
-                            $state <= 100 => 'warning',
-                            default       => 'danger',
-                        }),
-                ])
-                ->columns(3),
+        if (! is_numeric($latitude) || ! is_numeric($longitude)) {
+            return null;
+        }
 
-            Section::make('Tiempos')
-                ->icon('heroicon-o-clock')
-                ->description('Marcas de tiempo en zona horaria América/Lima')
-                ->schema([
-                    TextEntry::make('time')
-                        ->label('Hora GPS')
-                        ->icon('heroicon-m-clock')
-                        ->formatStateUsing(fn (int $state): string => Carbon::createFromTimestampMs($state)->setTimezone('America/Lima')->format('d/m/Y H:i:s'))
-                        ->helperText(fn (GpsTrack $record): string => Carbon::createFromTimestampMs($record->time)->setTimezone('America/Lima')->diffForHumans()),
-                    TextEntry::make('elapsed_realtime_millis')
-                        ->label('Tiempo desde boot')
-                        ->icon('heroicon-m-arrow-path')
-                        ->formatStateUsing(function (int $state): string {
-                            $seconds = (int) ($state / 1000);
-                            $h = intdiv($seconds, 3600);
-                            $m = intdiv($seconds % 3600, 60);
-                            $s = $seconds % 60;
-
-                            return $h > 0
-                                ? "{$h}h {$m}m {$s}s"
-                                : ($m > 0 ? "{$m}m {$s}s" : "{$s}s");
-                        })
-                        ->helperText('Tiempo transcurrido desde el último reinicio del dispositivo'),
-                    TextEntry::make('created_at')
-                        ->label('Registrado en sistema')
-                        ->icon('heroicon-m-server')
-                        ->dateTime('d/m/Y H:i:s', timezone: 'America/Lima')
-                        ->helperText(fn (GpsTrack $record): string => $record->created_at->setTimezone('America/Lima')->diffForHumans()),
-                ])
-                ->columns(3),
-        ]);
+        return sprintf('https://www.google.com/maps?q=%s,%s', $latitude, $longitude);
     }
 
     public static function getPages(): array
     {
         return [
             'index' => Pages\ListGpsTracks::route('/'),
-            'view'  => Pages\ViewGpsTrack::route('/{record}'),
         ];
     }
 }
