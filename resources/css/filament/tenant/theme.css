@@ -1,0 +1,19 @@
+/*
+ * Tema del panel de tenants.
+ *
+ * Filament publica un CSS ya compilado que sólo incluye las utilidades que él
+ * mismo usa; por eso las clases de Tailwind de nuestras vistas (grid, tabular-nums,
+ * text-[11px], rounded-xl…) no existían y la información se veía como texto plano.
+ *
+ * Con este tema, Tailwind vuelve a compilar incluyendo nuestras vistas, así que
+ * cualquier utilidad usada en el panel (y en el Reporte de Recorrido) existe.
+ */
+
+@import '../../../../vendor/filament/filament/resources/css/theme.css';
+
+/* Utilidades que necesita Filament para sus propios componentes. */
+@source '../../../../vendor/filament/**/resources/views/**/*.blade.php';
+
+/* Nuestras vistas del panel de tenants. */
+@source '../../../../app/Filament/Tenant/**/*.php';
+@source '../../../../resources/views/filament/tenant/**/*.blade.php';

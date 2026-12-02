@@ -408,51 +408,135 @@
             <span class="text-sm font-medium text-primary-700 dark:text-primary-300">Cargando recorrido…</span>
         </div>
 
+        @php
+            $formData = $this->form->getState();
+            $periodText = match ($formData['dateFilter'] ?? 'today') {
+                'yesterday' => 'Ayer · ' . now()->setTimezone('America/Lima')->subDay()->format('d/m/Y'),
+                'custom' => ($formData['startDate'] ?? '') . ' → ' . ($formData['endDate'] ?? ''),
+                default => 'Hoy · ' . now()->setTimezone('America/Lima')->format('d/m/Y'),
+            };
+            $kpis = [
+                [
+                    'label' => 'Unidades con datos',
+                    'value' => (string) ($groupTotals['units'] ?? 0),
+                    'meta' => 'de ' . ($groupTotals['units_requested'] ?? 0) . ' en el reporte',
+                    'icon' => 'heroicon-o-signal',
+                    'tone' => 'primary',
+                ],
+                [
+                    'label' => 'Puntos GPS',
+                    'value' => number_format($pointsCount, 0, ',', '.'),
+                    'meta' => 'lecturas en el período',
+                    'icon' => 'heroicon-o-map-pin',
+                    'tone' => 'success',
+                ],
+                [
+                    'label' => 'Distancia total',
+                    'value' => $distanceFormatted,
+                    'meta' => 'recorrido sumado del grupo',
+                    'icon' => 'heroicon-o-arrows-right-left',
+                    'tone' => 'info',
+                ],
+                [
+                    'label' => 'Ventana con actividad',
+                    'value' => $durationFormatted,
+                    'meta' => $periodText,
+                    'icon' => 'heroicon-o-clock',
+                    'tone' => 'warning',
+                ],
+            ];
+        @endphp
+
+        @if($reportGenerated)
+            <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                @foreach($kpis as $kpi)
+                    <div class="flex items-start gap-3 rounded-xl bg-white p-4 shadow-sm ring-1 ring-gray-950/5 dark:bg-white/5 dark:ring-white/10">
+                        <span @class([
+                            'flex h-10 w-10 shrink-0 items-center justify-center rounded-lg',
+                            'bg-primary-50 text-primary-600 dark:bg-primary-500/10 dark:text-primary-400' => $kpi['tone'] === 'primary',
+                            'bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400' => $kpi['tone'] === 'success',
+                            'bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-400' => $kpi['tone'] === 'info',
+                            'bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400' => $kpi['tone'] === 'warning',
+                        ])>
+                            <x-filament::icon :icon="$kpi['icon']" class="h-5 w-5" />
+                        </span>
+                        <div class="min-w-0">
+                            <p class="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                                {{ $kpi['label'] }}
+                            </p>
+                            <p class="mt-0.5 text-2xl font-semibold tabular-nums leading-tight text-gray-950 dark:text-white">
+                                {{ $kpi['value'] }}
+                            </p>
+                            <p class="truncate text-xs text-gray-500 dark:text-gray-400">{{ $kpi['meta'] }}</p>
+                        </div>
+                    </div>
+                @endforeach
+            </div>
+        @endif
+
         <x-filament::section>
             <x-slot name="heading">
                 <div class="flex items-center gap-2">
-                    <x-filament::icon icon="heroicon-o-map-pin" class="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-                    <span>Mapa de Recorrido</span>
+                    <x-filament::icon icon="heroicon-o-map-pin" class="h-5 w-5 text-primary-600 dark:text-primary-400" />
+                    <span>{{ $detailDeviceId !== null ? 'Recorrido de la unidad' : 'Recorrido consolidado' }}</span>
                 </div>
             </x-slot>
 
-            <div class="gps-report-card relative">
-                @if($reportGenerated && $pointsCount > 0)
-                    <div class="absolute left-3 top-3 z-[500] flex items-center gap-2 rounded-lg border border-gray-200/80 bg-white px-2.5 py-1.5 shadow dark:border-white/10 dark:bg-gray-900">
-                        <x-filament::badge color="success" size="sm">
-                            <x-filament::icon icon="heroicon-s-map-pin" class="h-3.5 w-3.5" />
-                            {{ $pointsCount }}
-                        </x-filament::badge>
-                        <x-filament::badge color="info" size="sm">
-                            <x-filament::icon icon="heroicon-s-arrows-right-left" class="h-3.5 w-3.5" />
-                            {{ $distanceFormatted }}
-                        </x-filament::badge>
-                        <x-filament::badge color="warning" size="sm">
-                            <x-filament::icon icon="heroicon-s-clock" class="h-3.5 w-3.5" />
-                            {{ $durationFormatted }}
-                        </x-filament::badge>
-                        @php
-                            $formData = $this->form->getState();
-                            $dateFilter = $formData['dateFilter'] ?? 'today';
-                            $startDate = $formData['startDate'] ?? '';
-                            $endDate = $formData['endDate'] ?? '';
-                        @endphp
-                        <x-filament::badge color="gray" size="sm">
-                            <x-filament::icon icon="heroicon-s-calendar-days" class="h-3.5 w-3.5" />
-                            @if($dateFilter === 'today') Hoy
-                            @elseif($dateFilter === 'yesterday') Ayer
-                            @else {{ $startDate }} → {{ $endDate }}
-                            @endif
-                        </x-filament::badge>
-                    </div>
+            <x-slot name="description">
+                @if($detailDeviceId !== null)
+                    {{ $detailLabel }} · {{ $pointsCount }} lecturas · {{ $periodText }}
+                @else
+                    Una polilínea por unidad · {{ $groupTotals['units'] ?? 0 }} de {{ $groupTotals['units_requested'] ?? 0 }} unidades con datos · {{ $periodText }}
                 @endif
+            </x-slot>
 
+            @if(count($mapRoutes) > 0 || $detailDeviceId !== null)
+                <div class="mb-3 flex flex-wrap items-center justify-between gap-3">
+                    @if(count($mapRoutes) > 1 && $detailDeviceId === null)
+                        <div class="flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto">
+                            @foreach($mapRoutes as $route)
+                                <label class="inline-flex cursor-pointer items-center gap-2 rounded-full border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 transition hover:border-gray-300 focus-within:ring-2 focus-within:ring-primary-500 dark:border-white/10 dark:bg-white/5 dark:text-gray-200">
+                                    <input
+                                        type="checkbox"
+                                        checked
+                                        data-gps-route-toggle="{{ $route['device_id'] }}"
+                                        class="h-3.5 w-3.5 shrink-0 rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-white/20 dark:bg-white/5"
+                                    />
+                                    <span class="h-2 w-2 shrink-0 rounded-full" style="background-color: {{ $route['color'] }}"></span>
+                                    <span class="max-w-[13rem] truncate" title="{{ $route['label'] }}">{{ $route['short_label'] }}</span>
+                                </label>
+                            @endforeach
+                        </div>
+                    @else
+                        <span class="text-xs text-gray-500 dark:text-gray-400">
+                            @if($detailDeviceId !== null)
+                                Detalle de una unidad · las demás quedan en la tabla
+                            @else
+                                Recorrido de una sola unidad
+                            @endif
+                        </span>
+                    @endif
+
+                    @if($detailDeviceId !== null && count($mapRoutes) > 1)
+                        <x-filament::button
+                            color="gray"
+                            size="sm"
+                            icon="heroicon-m-map"
+                            wire:click="showGroup"
+                        >
+                            Ver todas las unidades
+                        </x-filament::button>
+                    @endif
+                </div>
+            @endif
+
+            <div class="gps-report-card relative">
                 <div wire:ignore class="gps-report-map-wrap">
                     <div id="gps-report-map"></div>
                 </div>
 
                 <div id="gps-player-container">
-                    @if($pointsCount > 0)
+                    @if(count($mapPoints) > 0)
                         <div id="gps-player" class="gps-report-player" wire:key="gps-player-{{ count($mapPoints) }}">
                             <button id="gps-player-reset" type="button" title="Reiniciar" aria-label="Reiniciar" class="reset-btn">
                                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-4 h-4">
@@ -499,11 +583,140 @@
 
             </div>
         </x-filament::section>
+
+        <x-filament::section>
+            <x-slot name="heading">
+                <div class="flex items-center gap-2">
+                    <x-filament::icon icon="heroicon-o-table-cells" class="h-5 w-5 text-primary-600 dark:text-primary-400" />
+                    <span>Resumen por unidad</span>
+                </div>
+            </x-slot>
+
+            <x-slot name="description">
+                @if($detailDeviceId !== null)
+                    Viendo el detalle de {{ $detailLabel }} · hacé clic en otra fila para cambiar
+                @elseif(count($unitReports) > 1)
+                    Hacé clic en una fila para ver el recorrido de esa unidad
+                @else
+                    Detalle del período seleccionado
+                @endif
+            </x-slot>
+
+            @if(count($unitReports) > 0)
+                <div class="-mx-2 overflow-x-auto sm:mx-0">
+                    <table class="w-full min-w-[46rem] border-separate border-spacing-0 text-sm">
+                        <caption class="sr-only">Resumen de recorrido por unidad</caption>
+                        <thead>
+                            <tr>
+                                <th scope="col" class="w-8 rounded-tl-lg"></th>
+                                <th scope="col" class="border-b border-gray-200 px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:border-white/10 dark:text-gray-400">
+                                    Unidad
+                                </th>
+                                <th scope="col" class="border-b border-gray-200 px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:border-white/10 dark:text-gray-400">
+                                    Puntos
+                                </th>
+                                <th scope="col" class="border-b border-gray-200 px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:border-white/10 dark:text-gray-400">
+                                    Distancia
+                                </th>
+                                <th scope="col" class="border-b border-gray-200 px-3 py-2.5 text-right text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:border-white/10 dark:text-gray-400">
+                                    Duración
+                                </th>
+                                <th scope="col" class="hidden border-b border-gray-200 px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-500 lg:table-cell dark:border-white/10 dark:text-gray-400">
+                                    Primera lectura
+                                </th>
+                                <th scope="col" class="hidden rounded-tr-lg border-b border-gray-200 px-3 py-2.5 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-500 lg:table-cell dark:border-white/10 dark:text-gray-400">
+                                    Última lectura
+                                </th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach($unitReports as $row)
+                                <tr
+                                    wire:key="unit-row-{{ $row['device_id'] }}"
+                                    wire:click="selectUnit('{{ $row['device_id'] }}')"
+                                    wire:keydown.enter="selectUnit('{{ $row['device_id'] }}')"
+                                    tabindex="0"
+                                    @if($detailDeviceId === $row['device_id']) aria-current="true" @endif
+                                    @class([
+                                        'group cursor-pointer outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500',
+                                        'hover:bg-gray-50 dark:hover:bg-white/5',
+                                        'bg-primary-50/70 dark:bg-primary-500/10' => $detailDeviceId === $row['device_id'],
+                                    ])
+                                >
+                                    <td @class([
+                                        'border-b border-gray-100 py-3 pl-3 pr-0 dark:border-white/5',
+                                        'border-l-2 border-l-primary-500' => $detailDeviceId === $row['device_id'],
+                                        'border-l-2 border-l-transparent' => $detailDeviceId !== $row['device_id'],
+                                    ])>
+                                        <span class="block h-2.5 w-2.5 rounded-full" style="background-color: {{ $row['color'] }}"></span>
+                                    </td>
+                                    <td class="border-b border-gray-100 px-3 py-3 dark:border-white/5">
+                                        <div class="flex flex-col gap-0.5">
+                                            <span class="font-medium tabular-nums text-gray-950 dark:text-white">{{ $row['imei'] }}</span>
+                                            <span class="text-xs text-gray-500 dark:text-gray-400">{{ $row['user_name'] }}</span>
+                                        </div>
+                                    </td>
+                                    <td class="border-b border-gray-100 px-3 py-3 text-right dark:border-white/5">
+                                        @if($row['has_data'])
+                                            <span class="font-medium tabular-nums text-gray-950 dark:text-white">{{ $row['points'] }}</span>
+                                        @else
+                                            <x-filament::badge color="gray" size="sm">Sin lecturas</x-filament::badge>
+                                        @endif
+                                    </td>
+                                    <td class="border-b border-gray-100 px-3 py-3 text-right tabular-nums text-gray-700 dark:border-white/5 dark:text-gray-200">
+                                        {{ $row['distance'] }}
+                                    </td>
+                                    <td class="border-b border-gray-100 px-3 py-3 text-right tabular-nums text-gray-700 dark:border-white/5 dark:text-gray-200">
+                                        {{ $row['duration'] }}
+                                    </td>
+                                    <td class="hidden border-b border-gray-100 px-3 py-3 text-xs tabular-nums text-gray-500 lg:table-cell dark:border-white/5 dark:text-gray-400">
+                                        {{ $singleDayPeriod ? $row['first_time_short'] : $row['first_time'] }}
+                                    </td>
+                                    <td class="hidden border-b border-gray-100 px-3 py-3 text-xs tabular-nums text-gray-500 lg:table-cell dark:border-white/5 dark:text-gray-400">
+                                        {{ $singleDayPeriod ? $row['last_time_short'] : $row['last_time'] }}
+                                    </td>
+                                </tr>
+                            @endforeach
+                        </tbody>
+                        <tfoot>
+                            <tr class="bg-gray-50/80 dark:bg-white/5">
+                                <td class="py-3 pl-3"></td>
+                                <td class="px-3 py-3">
+                                    <div class="flex flex-col gap-0.5">
+                                        <span class="text-[11px] font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">
+                                            Total del grupo
+                                        </span>
+                                        <span class="text-xs text-gray-500 dark:text-gray-400">
+                                            {{ $groupTotals['units'] ?? 0 }} {{ ($groupTotals['units'] ?? 0) === 1 ? 'unidad con datos' : 'unidades con datos' }}
+                                        </span>
+                                    </div>
+                                </td>
+                                <td class="px-3 py-3 text-right font-semibold tabular-nums text-gray-950 dark:text-white">{{ $pointsCount }}</td>
+                                <td class="px-3 py-3 text-right font-semibold tabular-nums text-gray-950 dark:text-white">{{ $distanceFormatted }}</td>
+                                <td class="px-3 py-3 text-right font-semibold tabular-nums text-gray-950 dark:text-white">{{ $durationFormatted }}</td>
+                                <td class="hidden px-3 py-3 lg:table-cell" colspan="2"></td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </div>
+            @else
+                <div class="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-gray-200 px-6 py-12 text-center dark:border-white/10">
+                    <span class="flex h-12 w-12 items-center justify-center rounded-full bg-gray-100 text-gray-400 dark:bg-white/5 dark:text-gray-500">
+                        <x-filament::icon icon="heroicon-o-inbox" class="h-6 w-6" />
+                    </span>
+                    <p class="text-sm font-medium text-gray-950 dark:text-white">No hay unidades para este período</p>
+                    <p class="max-w-sm text-xs text-gray-500 dark:text-gray-400">
+                        Probá con otro período o seleccioná unidades distintas en el filtro de arriba.
+                    </p>
+                </div>
+            @endif
+        </x-filament::section>
     </div>
 
     <script>
         window.__gpsReportPoints = @json($mapPoints);
         window.__gpsReportSegments = @json($reportSegments);
+        window.__gpsRoutes = @json($mapRoutes);
 
         if (!window.__gpsPlayer) {
             window.__gpsPlayer = {
@@ -899,8 +1112,129 @@
             document.addEventListener('DOMContentLoaded', function () {
                 if (window.__gpsReportPoints && window.__gpsReportPoints.length > 0) {
                     initOrUpdateMap(window.__gpsReportPoints, window.__gpsReportSegments);
+                } else if (window.__gpsRoutes && window.__gpsRoutes.length > 0) {
+                    initGroupMap(window.__gpsRoutes);
                 }
             });
         }
+
+        // ---------- Modo grupal: una polilínea por unidad ----------
+        function gpsToCoords(pts) {
+            return (pts || [])
+                .map(function (point) { return [parseFloat(point.latitude), parseFloat(point.longitude)]; })
+                .filter(function (coords) { return !Number.isNaN(coords[0]) && !Number.isNaN(coords[1]); });
+        }
+
+        function bindRouteToggles() {
+            var toggles = document.querySelectorAll('[data-gps-route-toggle]');
+
+            toggles.forEach(function (checkbox) {
+                checkbox.onchange = function () {
+                    var map = window.__gpsReportMap;
+                    if (!map) return;
+
+                    var deviceId = checkbox.getAttribute('data-gps-route-toggle');
+                    var layers = (window.__gpsRouteLayers || {})[deviceId] || [];
+
+                    layers.forEach(function (layer) {
+                        if (checkbox.checked) {
+                            layer.addTo(map);
+                        } else {
+                            map.removeLayer(layer);
+                        }
+                    });
+                };
+            });
+        }
+
+        function initGroupMap(routes) {
+            var p = window.__gpsPlayer;
+
+            if (p.intervalId) {
+                clearTimeout(p.intervalId);
+                p.intervalId = null;
+            }
+            p.playing = false;
+            p.currentIndex = 0;
+            p.trackerMarker = null;
+
+            if (window.__gpsReportMap) {
+                window.__gpsReportMap.remove();
+                window.__gpsReportMap = null;
+            }
+
+            window.__gpsReportPolylines = [];
+            window.__gpsRouteLayers = {};
+
+            var container = document.getElementById('gps-report-map');
+            if (!container) return;
+
+            var map = L.map('gps-report-map', { zoomControl: true }).setView([-12.046374, -77.042793], 12);
+
+            L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+                maxZoom: 19,
+            }).addTo(map);
+
+            window.__gpsReportMap = map;
+
+            var allCoords = [];
+
+            (routes || []).forEach(function (route) {
+                var layers = [];
+
+                (route.segments || []).forEach(function (segment) {
+                    var coords = gpsToCoords(segment);
+
+                    if (coords.length < 2) {
+                        allCoords = allCoords.concat(coords);
+                        return;
+                    }
+
+                    var polyline = L.polyline(coords, {
+                        color: route.color || '#10b981',
+                        weight: 4,
+                        opacity: 0.9,
+                        lineCap: 'round',
+                        lineJoin: 'round',
+                    }).addTo(map);
+
+                    if (route.label) {
+                        polyline.bindTooltip(route.label, { sticky: true });
+                    }
+
+                    layers.push(polyline);
+                    window.__gpsReportPolylines.push(polyline);
+                    allCoords = allCoords.concat(coords);
+                });
+
+                window.__gpsRouteLayers[route.device_id] = layers;
+            });
+
+            if (allCoords.length === 1) {
+                map.setView(allCoords[0], 16);
+            } else if (allCoords.length > 1) {
+                map.fitBounds(L.latLngBounds(allCoords), {
+                    padding: [60, 60],
+                    maxZoom: 16,
+                });
+            }
+
+            bindRouteToggles();
+        }
+
+        window.initGroupMap = initGroupMap;
+
+        if (window.__gpsReportGroupListener) {
+            document.removeEventListener('gps-report-group', window.__gpsReportGroupListener);
+        }
+        window.__gpsReportGroupListener = function (event) {
+            var routes = (event.detail && event.detail.routes) || window.__gpsRoutes || [];
+            window.__gpsRoutes = routes;
+            setTimeout(function () {
+                initGroupMap(routes);
+            }, 150);
+        };
+        document.addEventListener('gps-report-group', window.__gpsReportGroupListener);
     </script>
 </x-filament-panels::page>

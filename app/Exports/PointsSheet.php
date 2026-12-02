@@ -17,9 +17,13 @@ use PhpOffice\PhpSpreadsheet\Style\Fill;
 
 class PointsSheet implements FromCollection, ShouldAutoSize, WithEvents, WithHeadings, WithMapping, WithTitle
 {
+    /** Contador de fila por instancia: cada hoja numera desde 1. */
+    private int $rowIndex = 0;
+
     public function __construct(
         private readonly Collection $points,
         private readonly GpsRouteReportService $reportService,
+        private readonly string $sheetTitle = 'Recorrido',
     ) {}
 
     public function collection(): Collection
@@ -29,7 +33,7 @@ class PointsSheet implements FromCollection, ShouldAutoSize, WithEvents, WithHea
 
     public function title(): string
     {
-        return 'Recorrido';
+        return $this->sheetTitle;
     }
 
     public function headings(): array
@@ -39,8 +43,8 @@ class PointsSheet implements FromCollection, ShouldAutoSize, WithEvents, WithHea
 
     public function map($point): array
     {
-        static $index = 0;
-        $index++;
+        $this->rowIndex++;
+        $index = $this->rowIndex;
 
         $timeHuman = now()
             ->setTimestamp((int) ($point->time / 1000))

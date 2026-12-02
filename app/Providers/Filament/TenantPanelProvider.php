@@ -34,6 +34,7 @@ class TenantPanelProvider extends PanelProvider
             ->id('tenant')
             ->path('app')
             ->login(Login::class)
+            ->viteTheme('resources/css/filament/tenant/theme.css')
             ->colors([
                 'primary' => Color::Indigo,
             ])

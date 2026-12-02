@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace App\Filament\Tenant\Pages;
 
-use App\Exports\GpsTrackExport;
+use App\Dto\DeviceRouteReport;
+use App\Dto\GroupRouteReport;
+use App\Exports\GroupGpsTrackExport;
 use App\Models\Tenant\Device;
 use App\Services\GpsRouteReportService;
 use Carbon\Carbon;
@@ -16,13 +18,27 @@ use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Schema;
 use Filament\Support\Enums\Width;
-use Illuminate\Support\Collection;
-use Illuminate\Support\Str;
 use Maatwebsite\Excel\Facades\Excel;
 use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
+/**
+ * Reporte de Recorrido en modo grupal.
+ *
+ * Genera el recorrido de varias unidades en un solo reporte con una cantidad
+ * fija de consultas (3), sin importar cuántas unidades se incluyan: los datos
+ * se piden por lote y se agrupan en memoria (ver GpsTrackReportRepository).
+ */
 class GpsRouteReportPage extends Page
 {
+    /** Tope de unidades por reporte, para no saturar la base ni la memoria. */
+    public const MAX_UNITS = 30;
+
+    /** Decimación del trazo grupal: 1 punto cada 5 minutos. */
+    public const GROUP_DECIMATION_MS = 300_000;
+
+    /** Decimación del detalle de una unidad: 1 punto por minuto. */
+    public const DETAIL_DECIMATION_MS = 60_000;
+
     protected static ?string $resource = null;
 
     protected string $view = 'filament.tenant.pages.gps-route-report';
@@ -41,15 +57,8 @@ class GpsRouteReportPage extends Page
 
     public ?array $data = [];
 
-    private ?array $deviceOptionsCache = null;
-
-    /** Cache key for full reportPoints — kept out of Livewire state to avoid large payloads. */
-    public ?string $reportCacheKey = null;
-
-    /** Decimated points for map + player (1 pt/min). Full data lives in cache. */
-    public array $mapPoints = [];
-
-    public array $reportSummary = [];
+    // ---- Estado del reporte grupal
+    public bool $reportGenerated = false;
 
     public int $pointsCount = 0;
 
@@ -57,29 +66,48 @@ class GpsRouteReportPage extends Page
 
     public string $durationFormatted = '0min';
 
-    public string $firstTimeFormatted = 'N/A';
+    /** @var array<int, array<string, mixed>> Filas de la tabla resumen por unidad. */
+    public array $unitReports = [];
 
-    public string $lastTimeFormatted = 'N/A';
+    /** @var array<int, array<string, mixed>> Rutas del mapa (una polilínea por unidad). */
+    public array $mapRoutes = [];
 
-    public bool $reportGenerated = false;
+    /** @var array<string, mixed> Totales consolidados del grupo. */
+    public array $groupTotals = [];
+
+    /** Unidad seleccionada para ver su detalle; null = vista grupal. */
+    public ?string $detailDeviceId = null;
+
+    public ?string $detailLabel = null;
+
+    /** El período abarca un único día: en la tabla alcanza con la hora. */
+    public bool $singleDayPeriod = true;
+
+    // ---- Puntos del reproductor (sólo cuando hay una unidad en foco)
+    public array $mapPoints = [];
 
     public array $reportSegments = [];
 
-    public int $perPage = 20;
+    /** Aviso cuando la flota supera el tope del reporte. */
+    public ?string $capNotice = null;
 
-    public int $currentPage = 1;
+    private ?array $deviceOptionsCache = null;
 
     public function mount(): void
     {
         abort_unless(static::canAccess(), 403);
 
         $today = now()->setTimezone('America/Lima')->format('Y-m-d');
+
         $this->form->fill([
-            'selectedDeviceId' => null,
+            'selectedDeviceIds' => $this->defaultDeviceIds(),
             'dateFilter' => 'today',
             'startDate' => $today,
             'endDate' => $today,
         ]);
+
+        // El reporte se genera al entrar: "Todas las unidades" ya está seleccionado.
+        $this->generateReport();
     }
 
     public function form(Schema $schema): Schema
@@ -93,24 +121,25 @@ class GpsRouteReportPage extends Page
                         Grid::make()
                             ->columns([
                                 'default' => 1,
-                                'sm'      => 2,
-                                'lg'      => 4,
+                                'sm' => 2,
+                                'lg' => 4,
                             ])
                             ->schema([
-                                Select::make('selectedDeviceId')
-                                    ->label('Dispositivo')
+                                Select::make('selectedDeviceIds')
+                                    ->label('Unidades')
                                     ->columnSpan([
                                         'default' => 1,
-                                        'sm'      => 2,
-                                        'lg'      => 2,
+                                        'sm' => 2,
+                                        'lg' => 2,
                                     ])
+                                    ->multiple()
                                     ->searchable()
-                                    ->placeholder('Seleccioná un dispositivo')
+                                    ->placeholder('Todas las unidades')
+                                    ->helperText(fn (): ?string => $this->capNotice)
                                     ->live()
                                     ->afterStateUpdated(fn () => $this->generateReport())
-                                    ->selectablePlaceholder(false)
                                     ->options(fn (): array => $this->getDeviceOptions())
-                                    ->getOptionLabelUsing(fn ($value): ?string => $this->getDeviceLabel($value))
+                                    ->getOptionLabelUsing(fn ($value): ?string => $this->getDeviceLabel((string) $value))
                                     ->getSearchResultsUsing(fn (string $search): array => $this->searchDevices($search))
                                     ->optionsLimit(50),
 
@@ -118,9 +147,9 @@ class GpsRouteReportPage extends Page
                                     ->label('Período')
                                     ->columnSpan(1)
                                     ->options([
-                                        'today'     => 'Hoy',
+                                        'today' => 'Hoy',
                                         'yesterday' => 'Ayer',
-                                        'custom'    => 'Personalizado',
+                                        'custom' => 'Personalizado',
                                     ])
                                     ->default('today')
                                     ->live()
@@ -151,217 +180,159 @@ class GpsRouteReportPage extends Page
     {
         $data = $this->form->getState();
 
-        if (blank($data['selectedDeviceId'] ?? null)) {
+        $deviceIds = $this->resolveDeviceIds($data['selectedDeviceIds'] ?? []);
+
+        if ($deviceIds === []) {
             $this->clearReport();
 
             return;
         }
 
-        $device = Device::query()->with('user')->find($data['selectedDeviceId']);
+        $this->singleDayPeriod = in_array($data['dateFilter'] ?? 'today', ['today', 'yesterday'], true);
 
-        if (! $device) {
-            $this->clearReport();
-
-            return;
-        }
-
-        $reportService = $this->getReportService();
         [$startTimeMs, $endTimeMs] = $this->getTimeRange($data);
-        $points = $reportService->getTracksForReport($data['selectedDeviceId'], $startTimeMs, $endTimeMs);
 
-        $originalCount = $points->count();
-        $points = $reportService->deduplicateConsecutivePoints($points);
+        $group = $this->getReportService()->buildGroupReport(
+            $deviceIds,
+            $startTimeMs,
+            $endTimeMs,
+            $this->getPeriodLabel($data),
+            self::GROUP_DECIMATION_MS,
+        );
 
-        logger()->info('GPS Report Result', ['count' => $points->count(), 'deduped' => $originalCount - $points->count(), 'range' => [$startTimeMs, $endTimeMs]]);
+        $this->applyGroupReport($group);
+    }
 
-        $pointsArray = $points->all();
-        $pointsCount = count($pointsArray);
-
-        $reportPoints = array_map(function (object $track, int $index) use ($pointsArray, $pointsCount, $reportService): array {
-            $timeHuman = now()
-                ->setTimestamp((int) ($track->time / 1000))
-                ->setTimezone('America/Lima')
-                ->format('d/m/Y H:i:s');
-
-            $speedHuman = '-';
-            if ($index > 0 && $pointsCount > 1) {
-                $prevTrack = $pointsArray[$index - 1];
-                $timeDiff  = (int) $track->time - (int) $prevTrack->time;
-                $speed     = $reportService->calculateSpeed(
-                    (float) $prevTrack->latitude,
-                    (float) $prevTrack->longitude,
-                    (float) $track->latitude,
-                    (float) $track->longitude,
-                    $timeDiff
-                );
-                $speedHuman = $speed ? "{$speed} km/h" : '-';
-            }
-
-            return [
-                'latitude'      => (float) $track->latitude,
-                'longitude'     => (float) $track->longitude,
-                'accuracy'      => $track->accuracy,
-                'accuracy_human'=> "{$track->accuracy} m",
-                'time'          => $track->time,
-                'time_human'    => $timeHuman,
-                'speed_human'   => $speedHuman,
-                'index'         => $index + 1,
-            ];
-        }, $pointsArray, array_keys($pointsArray));
-
-        // Store full reportPoints in server cache — never goes into Livewire state
-        if ($this->reportCacheKey) {
-            session()->forget($this->reportCacheKey);
-        }
-        $this->reportCacheKey = 'gps_report_' . Str::ulid();
-        session()->put($this->reportCacheKey, $reportPoints);
-
-        // Segment → decimate per segment → build mapSegments (polylines) + mapPoints (player)
-        $segments             = $reportService->segmentTracks($points);
+    /**
+     * Aplica el DTO grupal al estado del componente (una sola vez, sin reconsultar).
+     */
+    private function applyGroupReport(GroupRouteReport $group): void
+    {
+        $this->unitReports = $group->tableRows();
+        $this->mapRoutes = $group->mapRoutes();
+        $this->groupTotals = $group->totals();
+        $this->pointsCount = $group->pointsCount;
+        $this->distanceFormatted = $group->distanceHuman;
+        // A nivel grupal la duración útil es la ventana con actividad, no la suma por unidad.
+        $this->durationFormatted = $group->spanHuman;
+        $this->reportGenerated = true;
+        $this->detailDeviceId = null;
+        $this->detailLabel = null;
+        $this->mapPoints = [];
         $this->reportSegments = [];
-        $this->mapPoints      = [];
 
-        foreach ($segments as $segment) {
-            $decimated = $reportService->decimateSegmentForMap($segment);
+        $unitsWithData = $group->unitsWithData();
 
-            $this->reportSegments[] = array_map(fn (object $p): array => [
-                'latitude'  => (float) $p->latitude,
-                'longitude' => (float) $p->longitude,
-            ], $decimated);
+        // Una sola unidad en foco: se muestra su recorrido con el reproductor.
+        if ($group->unitsRequested === 1 && count($unitsWithData) === 1) {
+            $this->focusUnit($unitsWithData[0]);
 
-            foreach ($decimated as $p) {
-                $this->mapPoints[] = [
-                    'latitude'  => (float) $p->latitude,
-                    'longitude' => (float) $p->longitude,
-                    'time_human' => now()
-                        ->setTimestamp((int) ($p->time / 1000))
-                        ->setTimezone('America/Lima')
-                        ->format('d/m/Y H:i:s'),
-                ];
-            }
+            return;
         }
 
-        $distance = $pointsCount > 1 ? $reportService->calculateTotalDistance($points) : 0;
-        $duration = $reportService->calculateDuration($points);
+        $this->dispatch('gps-report-group', routes: $this->mapRoutes);
+    }
 
-        $this->pointsCount       = $pointsCount;
-        $this->distanceFormatted = $reportService->formatDistance($distance);
-        $this->durationFormatted = $reportService->formatDuration($duration);
-        $this->reportGenerated   = $pointsCount > 0;
-        $this->currentPage       = 1;
+    /**
+     * Ver el detalle de una unidad: 3 consultas dirigidas a esa unidad.
+     */
+    public function selectUnit(string $deviceId): void
+    {
+        $data = $this->form->getState();
+        [$startTimeMs, $endTimeMs] = $this->getTimeRange($data);
+
+        $report = $this->getReportService()->buildGroupReport(
+            [$deviceId],
+            $startTimeMs,
+            $endTimeMs,
+            $this->getPeriodLabel($data),
+            self::DETAIL_DECIMATION_MS,
+        );
+
+        $unit = $report->units[0] ?? null;
+
+        if ($unit === null) {
+            return;
+        }
+
+        $this->focusUnit($unit);
+    }
+
+    /**
+     * Vuelve a la vista grupal sin consultar la base de datos.
+     */
+    public function showGroup(): void
+    {
+        $this->detailDeviceId = null;
+        $this->detailLabel = null;
+        $this->mapPoints = [];
+        $this->reportSegments = [];
+
+        $this->dispatch('gps-report-group', routes: $this->mapRoutes);
+    }
+
+    private function focusUnit(DeviceRouteReport $unit): void
+    {
+        $this->detailDeviceId = $unit->deviceId;
+        $this->detailLabel = $unit->label();
+        $this->mapPoints = $unit->mapPoints;
+        $this->reportSegments = $unit->segments;
 
         $this->dispatch('gps-report-generated', points: $this->mapPoints, segments: $this->reportSegments);
-
-        if ($pointsCount > 0) {
-            $this->firstTimeFormatted = now()
-                ->setTimestamp((int) ($pointsArray[0]->time / 1000))
-                ->setTimezone('America/Lima')
-                ->format('d/m/Y H:i:s');
-
-            $this->lastTimeFormatted = now()
-                ->setTimestamp((int) ($pointsArray[$pointsCount - 1]->time / 1000))
-                ->setTimezone('America/Lima')
-                ->format('d/m/Y H:i:s');
-        }
-
-        $periodLabel = match ($data['dateFilter']) {
-            'today' => 'Hoy ('.now()->setTimezone('America/Lima')->format('d/m/Y').')',
-            'yesterday' => 'Ayer ('.now()->setTimezone('America/Lima')->subDay()->format('d/m/Y').')',
-            'custom' => ($data['startDate'] ?? '').' → '.($data['endDate'] ?? ''),
-        };
-
-        $this->reportSummary = [
-            'imei' => $device->imei,
-            'user_name' => $device->user?->name,
-            'user_email' => $device->user?->email,
-            'period' => $periodLabel,
-            'first_time' => $this->firstTimeFormatted,
-            'last_time' => $this->lastTimeFormatted,
-        ];
     }
 
     private function clearReport(): void
     {
-        if ($this->reportCacheKey) {
-            session()->forget($this->reportCacheKey);
-            $this->reportCacheKey = null;
-        }
-
-        $this->mapPoints         = [];
-        $this->reportSegments    = [];
-        $this->pointsCount       = 0;
+        $this->unitReports = [];
+        $this->mapRoutes = [];
+        $this->groupTotals = [];
+        $this->mapPoints = [];
+        $this->reportSegments = [];
+        $this->pointsCount = 0;
         $this->distanceFormatted = '0 m';
         $this->durationFormatted = '0min';
-        $this->reportGenerated   = false;
-        $this->currentPage       = 1;
+        $this->reportGenerated = false;
+        $this->detailDeviceId = null;
+        $this->detailLabel = null;
+
+        $this->dispatch('gps-report-group', routes: []);
     }
 
     public function exportToExcel(): ?BinaryFileResponse
     {
         $data = $this->form->getState();
+        $deviceIds = $this->resolveDeviceIds($data['selectedDeviceIds'] ?? []);
 
-        if (blank($data['selectedDeviceId'] ?? null) || ! $this->reportCacheKey) {
+        if ($deviceIds === []) {
             return null;
         }
 
-        $cachedPoints = session()->get($this->reportCacheKey, []);
+        [$startTimeMs, $endTimeMs] = $this->getTimeRange($data);
 
-        if (empty($cachedPoints)) {
+        // Una sola pasada: incluye los puntos crudos necesarios para las hojas por unidad.
+        $group = $this->getReportService()->buildGroupReport(
+            $deviceIds,
+            $startTimeMs,
+            $endTimeMs,
+            $this->getPeriodLabel($data),
+            self::GROUP_DECIMATION_MS,
+            includeRawPoints: true,
+        );
+
+        if (! $group->hasData()) {
             return null;
         }
 
-        $reportService = $this->getReportService();
+        $fileName = 'recorrido_'
+            . ($group->unitsWithData === 1 ? $group->units[0]->imei : 'grupal_' . $group->unitsWithData . '_unidades')
+            . '_' . now()->format('Y-m-d_His') . '.xlsx';
 
-        $points = collect($cachedPoints)->map(function (array $point): object {
-            $obj            = new \stdClass;
-            $obj->latitude  = $point['latitude'];
-            $obj->longitude = $point['longitude'];
-            $obj->accuracy  = $point['accuracy'];
-            $obj->time      = $point['time'];
-
-            return $obj;
-        });
-
-        $export = new GpsTrackExport($this->reportSummary, $points, $reportService);
-
-        $fileName = 'recorrido_'.($this->reportSummary['imei'] ?? 'dispositivo').'_'.now()->format('Y-m-d_His').'.xlsx';
-
-        return Excel::download($export, $fileName);
+        return Excel::download(new GroupGpsTrackExport($group, $this->getReportService()), $fileName);
     }
 
-    public function goToPage(int $page): void
+    public function goToMap(): void
     {
-        $this->currentPage = $page;
-    }
-
-    public function nextPage(): void
-    {
-        if ($this->currentPage < $this->getTotalPages()) {
-            $this->currentPage++;
-        }
-    }
-
-    public function previousPage(): void
-    {
-        if ($this->currentPage > 1) {
-            $this->currentPage--;
-        }
-    }
-
-    public function getPaginatedPoints(): array
-    {
-        if (! $this->reportCacheKey) {
-            return [];
-        }
-
-        $offset = ($this->currentPage - 1) * $this->perPage;
-
-        return array_slice(session()->get($this->reportCacheKey, []), $offset, $this->perPage);
-    }
-
-    public function getTotalPages(): int
-    {
-        return (int) ceil($this->pointsCount / $this->perPage);
+        $this->showGroup();
     }
 
     public static function canAccess(): bool
@@ -395,7 +366,68 @@ class GpsRouteReportPage extends Page
                 ->outlined()
                 ->action(fn () => $this->exportToExcel())
                 ->visible(fn () => $this->reportGenerated && $this->pointsCount > 0),
+
+            Action::make('showGroup')
+                ->label('Ver todas')
+                ->icon('heroicon-m-map')
+                ->color('gray')
+                ->outlined()
+                ->action(fn () => $this->showGroup())
+                ->visible(fn () => $this->detailDeviceId !== null && count($this->mapRoutes) > 1),
         ];
+    }
+
+    /**
+     * Unidades seleccionadas; si no hay ninguna, se asume "todas" (con tope).
+     *
+     * @param  array<int, string>  $selected
+     * @return array<int, string>
+     */
+    private function resolveDeviceIds(array $selected): array
+    {
+        $selected = array_values(array_filter($selected, fn ($id): bool => filled($id)));
+
+        if ($selected === []) {
+            return $this->defaultDeviceIds();
+        }
+
+        if (count($selected) > self::MAX_UNITS) {
+            $this->capNotice = 'Se muestran las primeras ' . self::MAX_UNITS . ' unidades seleccionadas.';
+            $selected = array_slice($selected, 0, self::MAX_UNITS);
+        }
+
+        return $selected;
+    }
+
+    /**
+     * IDs por defecto: todas las unidades, limitadas al tope del reporte.
+     *
+     * @return array<int, string>
+     */
+    private function defaultDeviceIds(): array
+    {
+        $query = Device::query()->select('id', 'imei')->orderBy('imei');
+        $total = (int) $query->count();
+
+        $ids = $query->limit(self::MAX_UNITS)->pluck('id')->all();
+
+        $this->capNotice = $total > self::MAX_UNITS
+            ? 'Mostrando ' . self::MAX_UNITS . ' de ' . $total . ' unidades. Acotá la selección o el período.'
+            : null;
+
+        return $ids;
+    }
+
+    /**
+     * @param  array<string, mixed>  $data
+     */
+    private function getPeriodLabel(array $data): string
+    {
+        return match ($data['dateFilter'] ?? 'today') {
+            'yesterday' => 'Ayer (' . now()->setTimezone('America/Lima')->subDay()->format('d/m/Y') . ')',
+            'custom' => ($data['startDate'] ?? '') . ' → ' . ($data['endDate'] ?? ''),
+            default => 'Hoy (' . now()->setTimezone('America/Lima')->format('d/m/Y') . ')',
+        };
     }
 
     private function getDeviceLabel(string $deviceId): ?string
@@ -409,9 +441,7 @@ class GpsRouteReportPage extends Page
             return null;
         }
 
-        $userName = $device->user?->name ?? 'Sin asignar';
-
-        return "{$device->imei}  ·  {$userName}";
+        return $this->deviceLabel($device);
     }
 
     private function searchDevices(string $search): array
@@ -420,13 +450,11 @@ class GpsRouteReportPage extends Page
             ->select('id', 'imei', 'user_id')
             ->with('user:id,name')
             ->where('imei', 'like', "%{$search}%")
-            ->orWhereHas('user', fn ($q) => $q->where('name', 'like', "%{$search}%"))
+            ->orWhereHas('user', fn ($query) => $query->where('name', 'like', "%{$search}%"))
             ->orderBy('imei')
             ->limit(50)
             ->get()
-            ->mapWithKeys(fn (Device $device): array => [
-                $device->id => "{$device->imei}  ·  ".($device->user?->name ?? 'Sin asignar'),
-            ])
+            ->mapWithKeys(fn (Device $device): array => [$device->id => $this->deviceLabel($device)])
             ->all();
     }
 
@@ -436,18 +464,19 @@ class GpsRouteReportPage extends Page
             return $this->deviceOptionsCache;
         }
 
-        $this->deviceOptionsCache = Device::query()
+        return $this->deviceOptionsCache = Device::query()
             ->select('id', 'imei', 'user_id')
             ->with('user:id,name')
             ->orderBy('imei')
             ->limit(50)
             ->get()
-            ->mapWithKeys(fn (Device $device): array => [
-                $device->id => "{$device->imei}  ·  ".($device->user?->name ?? 'Sin asignar'),
-            ])
+            ->mapWithKeys(fn (Device $device): array => [$device->id => $this->deviceLabel($device)])
             ->all();
+    }
 
-        return $this->deviceOptionsCache;
+    private function deviceLabel(Device $device): string
+    {
+        return "{$device->imei}  ·  " . ($device->user?->name ?? 'Sin asignar');
     }
 
     private function getReportService(): GpsRouteReportService
@@ -457,6 +486,10 @@ class GpsRouteReportPage extends Page
         return $service ??= app(GpsRouteReportService::class);
     }
 
+    /**
+     * @param  array<string, mixed>  $data
+     * @return array{0: int, 1: int}
+     */
     private function getTimeRange(array $data): array
     {
         $tz = 'America/Lima';
@@ -465,14 +498,6 @@ class GpsRouteReportPage extends Page
         $endDate = $data['endDate'] ?? null;
 
         return match ($dateFilter) {
-            'today' => (function () use ($tz): array {
-                $today = now()->setTimezone($tz)->startOfDay();
-
-                return [
-                    (int) $today->copy()->timestamp * 1000,
-                    (int) $today->copy()->endOfDay()->timestamp * 1000,
-                ];
-            })(),
             'yesterday' => (function () use ($tz): array {
                 $yesterday = now()->setTimezone($tz)->subDay()->startOfDay();
 
@@ -498,6 +523,14 @@ class GpsRouteReportPage extends Page
                 return [
                     (int) $start->timestamp * 1000,
                     (int) $end->timestamp * 1000,
+                ];
+            })(),
+            default => (function () use ($tz): array {
+                $today = now()->setTimezone($tz)->startOfDay();
+
+                return [
+                    (int) $today->copy()->timestamp * 1000,
+                    (int) $today->copy()->endOfDay()->timestamp * 1000,
                 ];
             })(),
         };
